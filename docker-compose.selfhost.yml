@@ -1,12 +1,18 @@
 # Self-hosting Docker Compose — starts PostgreSQL, backend, and frontend.
 #
-# Services bind to 127.0.0.1 only. For cross-machine or public access, front
-# them with a reverse proxy (Caddy / nginx / Cloudflare Tunnel) that terminates
-# TLS and forwards to 127.0.0.1:8080 (backend) and 127.0.0.1:3000 (frontend).
-# Do NOT change these bindings to 0.0.0.0 — Docker bypasses host firewalls
-# (UFW/iptables) by default, so the raw ports would be exposed to the internet
-# with the default JWT_SECRET and Postgres credentials. See:
-#   apps/docs/content/docs/self-host-quickstart.mdx
+# Services bind to 127.0.0.1 by default. For cross-machine or public access,
+# front them with a reverse proxy (Caddy / nginx / Cloudflare Tunnel) that
+# terminates TLS and forwards to 127.0.0.1:8080 (backend) and 127.0.0.1:3000
+# (frontend). See: apps/docs/content/docs/self-host-quickstart.mdx
+#
+# To expose the raw ports on the LAN (e.g. reach the web UI from another
+# machine as http://<host>:3000), set BIND_HOST in .env:
+#   BIND_HOST=0.0.0.0
+# WARNING: Docker bypasses host firewalls (UFW/iptables) by default, so with
+# BIND_HOST=0.0.0.0 the ports are reachable from anywhere that can route to
+# this host. Only do this on a trusted network AND after changing JWT_SECRET
+# and POSTGRES_PASSWORD from their defaults. The bind host defaults to
+# 127.0.0.1 when BIND_HOST is unset, so existing setups are unchanged.
 #
 # Usage:
 #   cp .env.example .env
@@ -44,7 +50,7 @@ services:
       postgres:
         condition: service_healthy
     ports:
-      - "127.0.0.1:${BACKEND_PORT:-8080}:8080"
+      - "${BIND_HOST:-127.0.0.1}:${BACKEND_PORT:-8080}:8080"
     volumes:
       - backend_uploads:/app/data/uploads
     environment:
@@ -125,7 +131,7 @@ services:
     depends_on:
       - backend
     ports:
-      - "127.0.0.1:${FRONTEND_PORT:-3000}:3000"
+      - "${BIND_HOST:-127.0.0.1}:${FRONTEND_PORT:-3000}:3000"
     environment:
       HOSTNAME: "0.0.0.0"
     restart: unless-stopped
