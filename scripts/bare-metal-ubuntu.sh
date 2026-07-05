@@ -38,7 +38,29 @@
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Locate the repo root by walking up from the script's location until we find
+# the workspace markers. This makes the script work whether it is placed in the
+# repo root, in scripts/, or invoked from anywhere via an absolute path.
+find_repo_root() {
+  local d; d="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  while [ "$d" != "/" ]; do
+    if [ -f "$d/pnpm-workspace.yaml" ] && [ -f "$d/server/go.mod" ]; then
+      printf '%s' "$d"; return 0
+    fi
+    d="$(dirname "$d")"
+  done
+  # Fall back to the current directory if it looks like the repo.
+  if [ -f "./pnpm-workspace.yaml" ] && [ -f "./server/go.mod" ]; then
+    pwd; return 0
+  fi
+  return 1
+}
+
+REPO_ROOT="$(find_repo_root)" || {
+  echo "✗ Could not find the Multica repo root (looked for pnpm-workspace.yaml + server/go.mod)." >&2
+  echo "  Place this script inside a cloned multica/ checkout and run it from there." >&2
+  exit 1
+}
 cd "$REPO_ROOT"
 
 STATE_DIR="$REPO_ROOT/.bare-metal"
@@ -84,7 +106,14 @@ install_go() {
   if command -v go >/dev/null 2>&1; then
     local have; have="$(go version | awk '{print $3}' | sed 's/go//')"
     if version_ge "$have" "1.26.0"; then ok "Go $have already installed"; return; fi
-    warn "Go $have is older than 1.26 — installing Go $GO_VERSION alongside it"
+    if version_ge "$have" "1.21.0"; then
+      # Go 1.21+ honours the go.mod version pin (go 1.26.1) and auto-downloads
+      # the matching toolchain on first build via GOTOOLCHAIN=auto. No manual
+      # install needed — avoids fetching the full tarball.
+      ok "Go $have present; toolchain will auto-fetch Go $GO_VERSION (go.mod pin) on build"
+      return
+    fi
+    warn "Go $have is too old for auto-toolchain — installing Go $GO_VERSION"
   fi
   need_sudo
   local arch tarball; arch="$(detect_arch)"
@@ -137,11 +166,37 @@ install_postgres() {
     return
   fi
   need_sudo
-  say "Installing PostgreSQL + contrib (provides pgcrypto)..."
-  $SUDO apt-get update -y
-  $SUDO apt-get install -y postgresql postgresql-contrib
-  $SUDO systemctl enable --now postgresql
-  ok "PostgreSQL installed"
+  if ! command -v psql >/dev/null 2>&1; then
+    say "Installing PostgreSQL + contrib (provides pgcrypto)..."
+    $SUDO apt-get update -y
+    $SUDO apt-get install -y postgresql postgresql-contrib
+  fi
+  start_postgres
+  ok "PostgreSQL installed and running"
+}
+
+start_postgres() {
+  # Prefer systemd; fall back to pg_ctlcluster when PID 1 is not systemd
+  # (e.g. inside containers), so the DB comes up either way.
+  if $SUDO systemctl enable --now postgresql >/dev/null 2>&1 && pg_isready >/dev/null 2>&1; then
+    return 0
+  fi
+  local ver; ver="$(pg_lsclusters -h 2>/dev/null | awk 'NR==1{print $1}')"
+  if [ -n "$ver" ]; then
+    say "systemd unavailable — starting cluster $ver/main directly..."
+    $SUDO pg_ctlcluster "$ver" main start >/dev/null 2>&1 || true
+  fi
+  for _ in $(seq 1 20); do pg_isready >/dev/null 2>&1 && return 0; sleep 1; done
+  pg_isready >/dev/null 2>&1 || warn "PostgreSQL did not report ready; check 'pg_lsclusters'."
+}
+
+# Run a command as the postgres OS superuser, whether we are root or not.
+pg_super() {
+  if [ "$(id -u)" -eq 0 ]; then
+    runuser -u postgres -- "$@"
+  else
+    sudo -u postgres "$@"
+  fi
 }
 
 provision_database() {
@@ -153,7 +208,7 @@ provision_database() {
   local db="${POSTGRES_DB:-multica}" user="${POSTGRES_USER:-multica}" pass="${POSTGRES_PASSWORD:-multica}"
   need_sudo
   say "Provisioning role '$user' and database '$db'..."
-  $SUDO -u postgres psql -v ON_ERROR_STOP=1 <<SQL
+  pg_super psql -v ON_ERROR_STOP=1 <<SQL
 DO \$\$
 BEGIN
   IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '${user}') THEN
@@ -164,16 +219,31 @@ BEGIN
 END
 \$\$;
 SQL
-  if ! $SUDO -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='${db}'" | grep -q 1; then
-    $SUDO -u postgres createdb -O "$user" "$db"
+  if ! pg_super psql -tAc "SELECT 1 FROM pg_database WHERE datname='${db}'" | grep -q 1; then
+    pg_super createdb -O "$user" "$db"
   fi
   # pgcrypto is the only hard-required extension (migration 001).
-  $SUDO -u postgres psql -d "$db" -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pgcrypto;' >/dev/null
+  pg_super psql -d "$db" -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pgcrypto;' >/dev/null
   ok "Database '$db' ready with pgcrypto enabled"
 }
 
+install_base_packages() {
+  # Base tools the build and this script rely on. Cheap and idempotent.
+  local pkgs="ca-certificates curl git openssl make gcc build-essential lsof"
+  local missing=0
+  for c in curl git openssl make gcc; do command -v "$c" >/dev/null 2>&1 || missing=1; done
+  if [ "$missing" -eq 1 ]; then
+    need_sudo
+    say "Installing base packages ($pkgs)..."
+    $SUDO apt-get update -y
+    # shellcheck disable=SC2086
+    $SUDO apt-get install -y $pkgs
+  fi
+  ok "Base packages present"
+}
+
 cmd_install() {
-  command -v curl >/dev/null 2>&1 || { need_sudo; $SUDO apt-get update -y && $SUDO apt-get install -y curl; }
+  install_base_packages
   install_go
   install_node
   install_pnpm
@@ -341,8 +411,15 @@ cmd_build() {
   say "Building backend, CLI, and migrate binaries..."
   make build
 
-  say "Installing JS dependencies..."
-  pnpm install --frozen-lockfile || pnpm install
+  say "Installing JS dependencies for the web app..."
+  # Scope the install to the web app plus its workspace deps (core/ui/views).
+  # This deliberately skips apps/desktop (Electron) and apps/mobile (Expo/RN),
+  # which are not needed to serve the web UI and otherwise pull large native
+  # binaries during postinstall. Belt-and-suspenders: skip those downloads too.
+  export ELECTRON_SKIP_BINARY_DOWNLOAD=1
+  export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+  pnpm install --filter "@multica/web..." --frozen-lockfile \
+    || pnpm install --filter "@multica/web..."
 
   say "Building the web frontend (this can take a few minutes)..."
   load_env
@@ -419,13 +496,18 @@ cmd_start() {
   mkdir -p "$LOG_DIR"
   command -v go >/dev/null 2>&1 || export PATH="/usr/local/go/bin:$PATH"
 
+  # </dev/null detaches stdin so the launcher never blocks waiting on the
+  # backgrounded services (or on any grandchild that inherits fds).
   say "Starting backend on 0.0.0.0:${PORT:-8080}..."
-  nohup ./server/bin/server >"$LOG_DIR/backend.log" 2>&1 &
+  nohup ./server/bin/server >"$LOG_DIR/backend.log" 2>&1 </dev/null &
   echo $! > "$STATE_DIR/backend.pid"
+  disown || true
 
   say "Starting frontend on 0.0.0.0:${FRONTEND_PORT:-3000}..."
-  ( cd "$REPO_ROOT" && HOSTNAME=0.0.0.0 nohup pnpm --filter @multica/web exec next start -H 0.0.0.0 -p "${FRONTEND_PORT:-3000}" \
-      >"$LOG_DIR/frontend.log" 2>&1 & echo $! > "$STATE_DIR/frontend.pid" )
+  HOSTNAME=0.0.0.0 nohup pnpm --filter @multica/web exec next start -H 0.0.0.0 -p "${FRONTEND_PORT:-3000}" \
+      >"$LOG_DIR/frontend.log" 2>&1 </dev/null &
+  echo $! > "$STATE_DIR/frontend.pid"
+  disown || true
 
   sleep 2
   echo
@@ -440,6 +522,17 @@ cmd_start() {
 
 _kill_pid() { local f="$1"; [ -f "$f" ] || return 0; local p; p="$(cat "$f")"; kill "$p" 2>/dev/null || true; rm -f "$f"; }
 
+_kill_port() {
+  # Kill whatever listens on a TCP port. next start spawns a child next-server
+  # process, so killing the recorded pnpm PID alone can orphan the listener.
+  local port="$1"
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -ti:"$port" 2>/dev/null | xargs -r kill 2>/dev/null || true
+  elif command -v fuser >/dev/null 2>&1; then
+    fuser -k "${port}/tcp" 2>/dev/null || true
+  fi
+}
+
 cmd_stop() {
   if [ "$USE_SYSTEMD" -eq 1 ] || systemctl is-active --quiet multica-backend 2>/dev/null; then
     need_sudo
@@ -447,9 +540,12 @@ cmd_stop() {
     ok "systemd services stopped"
     return
   fi
+  load_env 2>/dev/null || true
   say "Stopping background services..."
   _kill_pid "$STATE_DIR/frontend.pid"
   _kill_pid "$STATE_DIR/backend.pid"
+  _kill_port "${FRONTEND_PORT:-3000}"
+  _kill_port "${PORT:-8080}"
   ok "Stopped"
 }
 
